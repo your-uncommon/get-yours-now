@@ -270,7 +270,7 @@ function colorPage(){
  get('finish').onsubmit=e=>{e.preventDefault();addPiece(e.target,x)};
 }
 async function addPiece(form,x){if(busy)return;busy=true;x.size=get('size').value;const button=get('add'),status=get('error');button.disabled=true;form.inert=true;
- try{for(let i=0;i<x.files.length;i++){if(x.ids[i])continue;status.textContent='Uploading photo '+(i+1)+' of '+x.files.length+'…';const res=await api('/api/photo',{method:'POST',body:x.files[i]});if(!res||typeof res.id!=='string')throw Error('The photo was not saved. Please retry with your selection below.');x.ids[i]=res.id}
+ try{for(let i=0;i<x.files.length;i++){if(x.ids[i])continue;status.textContent='Saving photo '+(i+1)+' of '+x.files.length+'…';const key=crypto.randomUUID();await photoStore('readwrite',store=>store.put(x.files[i],key));x.ids[i]=key}
  const details=x.d===2?'Left caption: '+(x.captions[0]||'Blank')+' · Right caption: '+(x.captions[1]||'Blank'):x.d===4?'Born to '+x.details:x.details||(x.d===0?'Illustrated collage':'Eye photo strip');
  const item={pieceId:crypto.randomUUID(),design:x.d,variant:x.v,details,icons:x.icons,size:x.size,color:x.color,ink:x.ink,photos:x.ids.slice()};
  sessionStorage.setItem('uncommon-finished',JSON.stringify(item));draft=null;location.hash='order/'+item.pieceId;
@@ -317,31 +317,84 @@ function originalColors(){
  wireUpload();paint();
  form.onsubmit=e=>{e.preventDefault();addPiece(form,x)};
 }
-async function api(path,options){
- let response;
- try{response=await fetch(path,options)}catch{throw Error('Connection interrupted. Your selection is still here. Check your connection and try again.')}
- if(response.status===413)throw Error('This image is too large. Choose a JPG, PNG or WebP up to 8 MB.');
- if(!response.headers.get('content-type')?.includes('application/json')){
-  if(response.status===401||response.status===403||response.redirected)throw Error('Your shop session needs sign-in. Open the shop in a new tab, sign in, then return here and retry.');
-  throw Error('The order service could not be reached. Please retry from the hosted UNCOMMON shop.');
- }
- const data=await response.json();if(!response.ok)throw Error(data.error||'Could not save your request. Please retry.');return data;
+async function photoStore(mode, action) {
+ const db = await new Promise((resolve, reject) => {
+  const request = indexedDB.open('uncommon-order-photos', 1);
+  request.onupgradeneeded = () => request.result.createObjectStore('photos');
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(Error('Allow browser storage to save the selected photos.'));
+ });
+ try {
+  return await new Promise((resolve, reject) => {
+   const transaction = db.transaction('photos', mode);
+   const request = action(transaction.objectStore('photos'));
+   transaction.oncomplete = () => resolve(request.result);
+   transaction.onabort = () => reject(Error('Could not save or read the photo. Check available storage and retry.'));
+  });
+ } finally { db.close(); }
 }
+async function fitAttachment(file, budget) {
+ if(file.size <= budget) return file;
+ const image = new Image(), url = URL.createObjectURL(file);
+ try {
+  image.src = url;
+  await image.decode();
+  const canvas = document.createElement('canvas');
+  for(let edge = 2400; edge >= 320; edge = Math.floor(edge * 0.75)) {
+   const ratio = Math.min(1, edge / Math.max(image.width,image.height));
+   canvas.width = Math.max(1,Math.round(image.width * ratio));
+   canvas.height = Math.max(1,Math.round(image.height * ratio));
+   const ctx = canvas.getContext('2d');
+   ctx.fillStyle = '#fff'; ctx.fillRect(0,0,canvas.width,canvas.height);
+   ctx.drawImage(image,0,0,canvas.width,canvas.height);
+   const blob = await new Promise(resolve => canvas.toBlob(resolve,'image/jpeg',0.9));
+   if(blob && blob.size <= budget) return blob;
+  }
+  throw Error('These photos exceed the email size limit. Please split this cart into smaller orders.');
+ } finally {URL.revokeObjectURL(url);}
+}
+async function sendToShop(form) {
+ form.set('_template','table');
+ const result = await fetch('https://formsubmit.co/ajax/uncommonappearel@gmail.com',{method:'POST',body:form,headers:{Accept:'application/json'}});
+ const message = await result.json();
+ if(!result.ok || String(message.success)!=='true' || /activat|confirm your email/i.test(message.message||'')) throw Error(message.message || 'Your order could not be sent. Please try again.');
+}
+async function sendOrder(id,name,contact,items,total) {
+ const data = new FormData(), label = 'UN-'+id.slice(0,8).toUpperCase();
+ data.set('_subject','UNCOMMON order '+label);
+ data.set('Order',label);data.set('Customer',name);data.set('Contact',contact);
+ data.set('Items subtotal', '$'+total+' USD');data.set('Payment','Whish transfer pending; delivery fee at the door.');
+ const count=items.reduce((sum,item)=>sum+item.photos.length,0);
+ for(const [n,item] of items.entries()){
+  const p=product(item.design,item.variant);
+  data.set('Item '+(n+1),[p.name,p.garment,'$'+p.price,item.size,item.color,item.ink,item.details,...item.icons].join(' · '));
+  for(const [i,key] of item.photos.entries()){
+   const file=await photoStore('readonly',store=>store.get(key));
+   if(!file)throw Error('Photo missing for item '+(n+1)+'. Please remove and recreate that item to attach its photos.');
+   const photo=await fitAttachment(file,Math.floor(9500000/count));
+   const side=item.design===2&&i<2?['left','right'][i]:'photo-'+(i+1);
+   const ext={'image/png':'png','image/webp':'webp','image/jpeg':'jpg'}[photo.type]||'jpg';
+   const field='item-'+(n+1)+'-'+side;
+   data.append(field,photo,field+'.'+ext);
+  }
+ }
+ await sendToShop(data);
+}
+
 function finishedPage(id){
  const item=JSON.parse(sessionStorage.getItem('uncommon-finished')||'null');
  if(!item||item.pieceId!==id){location.replace('#cart');return}
  const p=product(item.design,item.variant);
- page('Your order','<article class="cart-row"><img src="'+productImages[p.art]+'" alt=""><div><strong>'+p.name+' · '+p.garment+'</strong><p>'+esc(item.size+' · '+item.color+' / '+item.ink)+'</p><small>'+item.photos.length+' photos · $'+p.price+'</small></div></article><div class="finish-actions"><button id="review-piece" aria-expanded="false" aria-controls="piece-details">Review order</button><button id="cart-piece">Add to cart</button><button class="solid" id="checkout-piece">Proceed to checkout</button></div><section id="piece-details" hidden><h2>Design details</h2><p>'+esc(item.details)+'</p>'+(item.icons?.length?'<ul>'+item.icons.map(v=>'<li>'+esc(v)+'</li>').join('')+'</ul>':'')+'</section><p id="error" role="status"></p>');
- get('review-piece').onclick=()=>{const details=get('piece-details');details.hidden=!details.hidden;get('review-piece').setAttribute('aria-expanded',String(!details.hidden))};
+ page('Your design is ready','<article class="cart-row"><img src="'+productImages[p.art]+'" alt=""><div><strong>'+p.name+' · '+p.garment+'</strong><p>'+esc(item.size+' · '+item.color+' / '+item.ink)+'</p><small>'+item.photos.length+' photos · $'+p.price+'</small></div></article><div class="finish-actions"><button id="cart-piece">Add to cart &amp; go back to collection</button><button class="solid" id="checkout-piece">Proceed to checkout</button></div><details id="piece-details"><summary>Review design details</summary><p>'+esc(item.details)+'</p>'+(item.icons?.length?'<ul>'+item.icons.map(v=>'<li>'+esc(v)+'</li>').join('')+'</ul>':'')+'</details><p id="error" role="status"></p>');
  function commit(destination){
   try{if(!cart.some(it=>it.pieceId===id))saveCart([...cart,item]);location.hash=destination}
   catch{get('error').textContent='Could not save this piece to your cart. Please try again.'}
  }
- get('cart-piece').onclick=()=>commit('cart');get('checkout-piece').onclick=()=>commit('checkout');
+ get('cart-piece').onclick=()=>commit('products');get('checkout-piece').onclick=()=>commit('checkout');
 }
 function cartPage(checkingOut=false){
  const total=cart.reduce((sum,it)=>sum+product(it.design,it.variant).price,0);
- page(checkingOut?'Checkout':'Your cart',cart.length?cart.map((it,i)=>{const p=product(it.design,it.variant);return '<article class="cart-row"><img src="'+productImages[p.art]+'" alt=""><div><strong>'+p.name+' · '+p.garment+'</strong><p>'+esc(it.size+' · '+it.color+' / '+it.ink)+'</p><small>'+it.photos.length+' photos · $'+p.price+'</small></div><button data-remove="'+i+'">Remove</button></article>'}).join('')+'<h2>Subtotal · $'+total+'</h2><p>Only the delivery fee is paid at the door.</p>'+(checkingOut?'<form id="checkout">'+field('Your name','<input required id="buyer" autocomplete="name" maxlength="120">')+field('Phone or email','<input required id="contact" maxlength="200">')+'<p class="hint">Place your order, then send the item subtotal in USD through your Whish app. </p><p id="error" role="status"></p><button class="solid">Continue to Whish · $'+total+'</button></form>':'<div class="finish-actions"><a href="#products">Continue shopping</a><a class="solid" href="#checkout">Proceed to checkout</a></div>'):'<p>Your cart is empty.</p><a class="create-link" href="#products">Explore the collection</a>');
+ page(checkingOut?'Checkout':'Your cart',cart.length?cart.map((it,i)=>{const p=product(it.design,it.variant);return '<article class="cart-row"><img src="'+productImages[p.art]+'" alt=""><div><strong>'+p.name+' · '+p.garment+'</strong><p>'+esc(it.size+' · '+it.color+' / '+it.ink)+'</p><small>'+it.photos.length+' photos · $'+p.price+'</small></div><button data-remove="'+i+'">Remove</button></article>'}).join('')+'<h2>Subtotal · $'+total+'</h2><p>Only the delivery fee is paid at the door.</p>'+(checkingOut?'<form id="checkout">'+field('Your name','<input required id="buyer" autocomplete="name" maxlength="120">')+field('Phone or email','<input required id="contact" maxlength="200">')+'<p class="hint">Your design and photos will be emailed to UNCOMMON through FormSubmit. Large images may be resized for delivery. After submitting, pay the item subtotal through Whish. </p><p id="error" role="status"></p><button class="solid">Continue to Whish · $'+total+'</button></form>':'<div class="finish-actions"><a href="#products">Continue shopping</a><a class="solid" href="#checkout">Proceed to checkout</a></div>'):'<p>Your cart is empty.</p><a class="create-link" href="#products">Explore the collection</a>');
  const last=localStorage.getItem('uncommon-last-payment');
  if(!cart.length&&last){const link=document.createElement('a');link.href='#payment/'+encodeURIComponent(last);link.className='create-link';link.textContent='View last Whish payment';shop.append(link)}
  cart.forEach((it,i)=>{
@@ -357,7 +410,9 @@ function cartPage(checkingOut=false){
  if(!cart.length||!checkingOut)return;
  get('checkout').onsubmit=async e=>{e.preventDefault();if(busy)return;busy=true;const button=e.target.querySelector('button');button.disabled=true;shop.inert=true;
  try{const id=localStorage.getItem('uncommon-request-id')||crypto.randomUUID();localStorage.setItem('uncommon-request-id',id);
- await api('/api/orders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,name:get('buyer').value.trim(),contact:get('contact').value.trim(),items:cart})});
+ await sendOrder(id,get('buyer').value.trim(),get('contact').value.trim(),cart,total);
+ localStorage.setItem('uncommon-payment-'+id,JSON.stringify({amount:total,status:'awaiting',recipient:'+961 76 762 697'}));
+ for(const item of cart)for(const key of item.photos)photoStore('readwrite',store=>store.delete(key)).catch(()=>{});
  localStorage.setItem('uncommon-last-payment',id);saveCart([]);sessionStorage.removeItem('uncommon-finished');location.hash='payment/'+id;}
  catch(err){get('error').textContent=err.message}finally{busy=false;shop.inert=false;button.disabled=false}};
 }
@@ -366,34 +421,24 @@ async function paymentPage(id){
  const routeHash=location.hash;
  page('Pay by Whish','<p>Loading payment details…</p>');
  try{
-  const endpoint='/api/payment/'+encodeURIComponent(id),p=await api(endpoint);
+  const p=JSON.parse(localStorage.getItem('uncommon-payment-'+id)||'null');
+  if(!p)throw Error('Open the payment page on the device where you placed your order, or email UNCOMMON for assistance.');
   if(location.hash!==routeHash)return;
   const summary='<p>Order <strong>UN-'+esc(id.slice(0,8).toUpperCase())+'</strong></p><h2>$'+esc(p.amount)+' USD</h2><p>This amount covers your items. Only the delivery fee is paid at the door.</p>';
   if(p.status!=='awaiting'){page(paymentLabels[p.status],summary+(p.status==='paid'?'<p>UNCOMMON has confirmed your transfer.</p>':'<p>Your transfer reference is with UNCOMMON for verification. Please keep your Whish receipt.</p>')+'<a href="#products">Back to products</a>');return}
   page('Pay by Whish',summary+'<div class="whish-instructions"><h3>Send your transfer</h3><p>Open your Whish app, choose a Whish-to-Whish transfer in USD, and enter the recipient number below. Check the recipient and amount before sending.</p><strong>+961 76 762 697</strong> <button id="copy-number" type="button">Copy number</button></div><form id="receipt">'+field('Whish transaction reference','<input id="transfer-ref" required maxlength="100" placeholder="From your completed transfer">')+'<p class="hint">Save this page to return after paying.</p><p id="error" role="status"></p><button class="solid">Send transfer reference</button></form>');
   get('copy-number').onclick=async e=>{try{await navigator.clipboard.writeText(p.recipient);e.target.textContent='Copied'}catch{get('error').textContent='Copy the recipient number shown above.'}};
-  get('receipt').onsubmit=async e=>{e.preventDefault();const button=e.target.querySelector('button');button.disabled=true;try{await api(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reference:get('transfer-ref').value.trim()})});await paymentPage(id)}catch(err){get('error').textContent=err.message;button.disabled=false}};
+  get('receipt').onsubmit=async e=>{e.preventDefault();const button=e.target.querySelector('button');button.disabled=true;try{const transfer=new FormData();transfer.set('_subject','Whish reference for UN-'+id.slice(0,8).toUpperCase());transfer.set('Order','UN-'+id.slice(0,8).toUpperCase());transfer.set('Whish reference',get('transfer-ref').value.trim());await sendToShop(transfer);p.status='review';localStorage.setItem('uncommon-payment-'+id,JSON.stringify(p));await paymentPage(id)}catch(err){get('error').textContent=err.message;button.disabled=false}};
  }catch(err){page('Payment details','<p>'+esc(err.message)+'</p>')}
 }
-async function studio(){
- page('Order inbox','<p>Loading orders…</p>');try{let orders=[],cursor;do{const data=await api('/api/studio/orders'+(cursor?'?cursor='+encodeURIComponent(cursor):''));orders.push(...data.orders);cursor=data.cursor}while(cursor);
- if(location.hash!=='#studio')return;
- page('Order inbox',orders.sort((a,b)=>b.date.localeCompare(a.date)).map(o=>'<article class="order"><h2>UN-'+esc(o.id.slice(0,8).toUpperCase())+'</h2>'+(o.payment?'<p>Whish · $'+esc(o.payment.amount)+' USD · '+esc(paymentLabels[o.payment.status])+'</p>'+(o.payment.reference?'<p>Transfer reference: '+esc(o.payment.reference)+'</p>':'')+(o.payment.status==='review'?'<button class="solid" data-confirm="'+esc(o.id)+'">Confirm funds received</button>':''):'')+'<p>'+esc(o.name)+' · '+esc(o.contact)+'</p>'+o.items.map(it=>'<h3>'+esc(it.label+' · '+it.garment+' · $'+it.price)+'</h3><p>'+esc(it.size+' · '+it.color+' / '+it.ink)+'</p><p>'+esc(it.details)+'</p><p>'+esc(it.icons.join(', '))+'</p><div class="photos">'+it.photos.map((id,i)=>'<a target="_blank" rel="noopener" href="/api/studio/photos/'+encodeURIComponent(id)+'"><img loading="lazy" alt="Open original photo '+(i+1)+'" src="/api/studio/photos/'+encodeURIComponent(id)+'"></a>').join('')+'</div>').join('')+'</article>').join('')||'<p>No submitted orders yet.</p>');
- shop.querySelectorAll('[data-confirm]').forEach(b=>b.onclick=async()=>{if(!confirm('Have you verified this transfer in your Whish account?'))return;b.disabled=true;try{await api('/api/studio/confirm-payment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:b.dataset.confirm})});await studio()}catch(err){b.disabled=false;alert(err.message)}});
- }catch(err){shop.innerHTML='<p>'+esc(err.message)+'</p>'}
-}
 function route(){
- const hosted='https://your-uncommon-studio.alikeaster1.chatgpt.site';
- if(location.origin!==hosted && /^#(?:create|build|colors|order|cart|checkout|payment|studio)(?:\/|$)/.test(location.hash)){
-  location.replace(hosted+'/'+location.hash);return;
- }
  clearPreviews();const [view,ds,vs]=location.hash.slice(1).split('/'),d=Number(ds),v=Number(vs);
  const active=['create','build','colors','order','cart','checkout','payment','studio'].includes(view);const products=view==='products'||view==='collection';
  home.hidden=active||products;get('collection').hidden=!products;shop.hidden=!active;
  document.title=products?'Products | UNCOMMON':'UNCOMMON — The Collection';
  if(drawer.open)drawer.close();scheduleSlide();
  if(!active){draft=null;window.scrollTo(0,0);return}
- if(view==='payment'){paymentPage(ds);return}if(view==='order'){finishedPage(ds);return}if(view==='cart'||view==='checkout'){cartPage(view==='checkout');return}if(view==='studio'){studio();return}
+ if(view==='payment'){paymentPage(ds);return}if(view==='order'){finishedPage(ds);return}if(view==='cart'||view==='checkout'){cartPage(view==='checkout');return}if(view==='studio'){location.replace('#products');return}
  if(!collection[d]){location.hash='collection';return}if(view==='create'){draft=null;picker(d);return}
  if(![0,1].includes(v)){location.hash='create/'+d;return}
  if(view==='colors'&&(!draft||draft.d!==d||draft.v!==v)){location.replace('#build/'+d+'/'+v);return}
